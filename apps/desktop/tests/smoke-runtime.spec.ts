@@ -1,6 +1,6 @@
 /** Behavioral checks for packaged smoke probe results. */
 
-import { describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   assertAttachmentProbe,
   assertOfficeSkillsLoadable,
@@ -8,6 +8,7 @@ import {
   ATTACHMENT_PROBE_IMAGE_EDGE,
   ATTACHMENT_PROBE_REQUEST_EDGE,
   hostRuntimeDirectory,
+  smokeOfficeOperations,
   type AttachmentProbeResult,
 } from '../scripts/smoke-runtime.ts'
 
@@ -51,6 +52,69 @@ describe('assertOfficeSkillsLoadable', () => {
 
   it('ignores empty results for skills outside the bundled Office set', () => {
     expect(() => { assertOfficeSkillsLoadable([...loadedSkills, { name: 'other', bytes: 0 }]) }).not.toThrow()
+  })
+})
+
+describe('smokeOfficeOperations', () => {
+  const intel = { platform: 'darwin', arch: 'x64' } as const
+  const hosted = { RUNNER_ENVIRONMENT: 'github-hosted', DSH_DESKTOP_UNSIGNED: '1', DSH_OFFICE_CONVERSION_TIMEOUT_MS: '180000' }
+  const run = (environment: NodeJS.ProcessEnv = hosted, arch = 'x64') =>
+    smokeOfficeOperations('http://localhost/', 'test', { ...intel, arch }, environment)
+  const timeout = () => new Response('engine timeout', { status: 504, headers: { 'x-office-kit-error': 'timeout' } })
+  function valid(path: string): Response {
+    if (path.endsWith('/pdf')) return new Response('%PDF-1.7\n%%EOF\n')
+    if (path.endsWith('/images')) return Response.json(['89504e470d0a1a0a'])
+    return new Response('504b0304')
+  }
+  afterEach(() => { vi.restoreAllMocks() })
+
+  it('retries only the timed-out export and gives each operation its own engine deadline plus HTTP overhead', async () => {
+    const paths: string[] = []
+    const deadlines = vi.spyOn(AbortSignal, 'timeout')
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const path = new URL(String(input)).pathname.slice('/desktop-smoke-office/'.length)
+      const fail = path === 'xlsx/ods' && !paths.includes(path)
+      paths.push(path)
+      return fail ? timeout() : valid(path)
+    })
+    await run()
+    expect(paths).toEqual(['docx/pdf', 'docx/images', 'docx/odt', 'xlsx/pdf', 'xlsx/images', 'xlsx/ods', 'xlsx/ods',
+      'xlsx/recalculate', 'pptx/pdf', 'pptx/images', 'pptx/odp'])
+    expect(deadlines.mock.calls).toEqual(paths.map(() => [240_000]))
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining('xlsx ods timed out'))
+  })
+
+  it('stops on the second engine timeout and identifies the failed operation', async () => {
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => timeout())
+    await expect(run()).rejects.toThrow('docx pdf failed on attempt 2')
+    expect(request).toHaveBeenCalledTimes(2)
+  })
+
+  it.each([
+    ['self-hosted', '1', 'x64'], ['github-hosted', '0', 'x64'], ['github-hosted', '1', 'arm64'],
+  ])('does not retry outside unsigned hosted Intel builds (%s, unsigned=%s, %s)', async (runner, unsigned, arch) => {
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async () => timeout())
+    await expect(run({ RUNNER_ENVIRONMENT: runner, DSH_DESKTOP_UNSIGNED: unsigned }, arch)).rejects.toThrow('attempt 1')
+    expect(request).toHaveBeenCalledOnce()
+  })
+
+  it.each([
+    ['unclassified gateway timeout', 'docx/pdf', () => new Response('timeout', { status: 504 })],
+    ['provider failure', 'docx/pdf', () => new Response('provider failed', { status: 500 })],
+    ['transport failure', 'docx/pdf', () => { throw new Error('disconnected') }],
+    ['truncated PDF', 'docx/pdf', () => new Response('%PDF-1.7')],
+    ['empty image list', 'xlsx/images', () => Response.json([])],
+    ['invalid PNG', 'docx/images', () => Response.json(['bad'])],
+    ['invalid ODS', 'xlsx/ods', () => new Response('bad')],
+    ['invalid recalculation', 'xlsx/recalculate', () => new Response('bad')],
+  ] as const)('fails immediately on %s', async (_label, operation, failure) => {
+    const request = vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
+      const path = String(input)
+      return path.endsWith(operation) ? failure() : valid(path)
+    })
+    await expect(run()).rejects.toThrow(`${operation.replace('/', ' ')} failed on attempt 1`)
+    expect(request.mock.calls.filter(([input]) => String(input).endsWith(operation))).toHaveLength(1)
   })
 })
 
