@@ -373,6 +373,9 @@
       name: '@deepseek-ai/dsh-office-kit'
       config:
         outputDirectory: !!js dshHomePath('office-kit', 'outputs')
+        # A 4-core packaging host exceeds the 60 s default while converting Office fixtures; a packaging
+        # lane raises the deadline through the environment without changing the shipped default.
+        timeoutMs: !!js Number(process.env.DSH_OFFICE_CONVERSION_TIMEOUT_MS || 60000)
 
     # Every profile uses the packaged Office skills. Desktop supplies their Python
     # environment through the primary runtime named by DSH_PRIMARY_RUNTIME and

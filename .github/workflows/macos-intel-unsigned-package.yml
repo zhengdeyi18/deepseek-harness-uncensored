@@ -96,6 +96,9 @@ jobs:
         env:
           PACKAGE_BUILD_VERSION: ${{ inputs.build_version }}
           DSH_DESKTOP_CUA_NATIVE_SOURCE: published
+          # The 4-core Intel runner exceeds the shipped 60 s Office conversion deadline during the
+          # packaged-runtime smoke; the product default is unchanged.
+          DSH_OFFICE_CONVERSION_TIMEOUT_MS: '180000'
         run: |
           args=()
           if [[ -n "$PACKAGE_BUILD_VERSION" ]]; then args+=(--build-version "$PACKAGE_BUILD_VERSION"); fi
@@ -132,12 +135,17 @@ jobs:
           retention-days: 14
 
       - name: Retain packaging diagnostics
+        # Only the journal and stage logs: the run directory also holds the downloaded Electron
+        # distribution, which would turn this artifact into hundreds of megabytes of nothing new.
         continue-on-error: true
         if: always()
         uses: actions/upload-artifact@v7.0.1
         with:
           name: macos-x64-unsigned-logs-${{ github.run_id }}-${{ github.run_attempt }}
           include-hidden-files: true
-          path: apps/desktop/.desktop-build/packaging-runs/
+          path: |
+            apps/desktop/.desktop-build/packaging-runs/**/events.jsonl
+            apps/desktop/.desktop-build/packaging-runs/**/*.json
+            apps/desktop/.desktop-build/packaging-runs/**/*.log
           if-no-files-found: warn
           retention-days: 14
