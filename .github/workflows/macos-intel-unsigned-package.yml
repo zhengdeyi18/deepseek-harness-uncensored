@@ -1,0 +1,107 @@
+name: Package Desktop · macOS · Intel · GitHub-hosted
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_version:
+        description: '可选：覆盖包版本号（留空则使用 apps/desktop/package.json 的产品版本）'
+        type: string
+        default: ''
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-desktop-unsigned-intel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  package:
+    runs-on: macos-15-intel
+    timeout-minutes: 300
+    defaults:
+      run:
+        shell: bash
+    env:
+      DSH_DESKTOP_TARGET_PLATFORM: darwin
+      DSH_DESKTOP_TARGET_ARCH: x64
+      DSH_TELEMETRY_DISABLED: '1'
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Check Intel build host
+        run: |
+          machine="$(uname -m)"
+          echo "Build host: macOS $(sw_vers -productVersion) / $(uname -m)"
+          if [[ "$machine" != x86_64 ]]; then
+            echo "::error::This workflow must run on an Intel (x86_64) macOS runner; got $machine"
+            exit 1
+          fi
+          df -h /
+
+      - uses: pnpm/action-setup@v5.0.0
+        with:
+          dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: '^24.22.3'
+          cache: pnpm
+
+      - name: Install locked dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Check packaging configuration and toolchain
+        run: pnpm run package:desktop:mac:x64:unsigned --check
+
+      - name: Build unsigned x86_64 installer
+        env:
+          PACKAGE_BUILD_VERSION: ${{ inputs.build_version }}
+        run: |
+          args=()
+          if [[ -n "$PACKAGE_BUILD_VERSION" ]]; then args+=(--build-version "$PACKAGE_BUILD_VERSION"); fi
+          pnpm run package:desktop:mac:x64:unsigned "${args[@]}"
+
+      - name: Collect installers
+        run: |
+          out="$RUNNER_TEMP/macos-x64-installers"
+          mkdir -p "$out"
+          find apps/desktop/.desktop-build/targets/mac-x64/unsigned-artifacts -type f \( -name '*.dmg' -o -name '*.zip' \) -exec cp -p {} "$out/" \;
+          if [[ -z "$(ls -A "$out")" ]]; then
+            echo '::error::No macOS x86_64 installer was produced'
+            exit 1
+          fi
+          ls -lh "$out"
+          {
+            echo '### macOS x86_64 unsigned installers'
+            echo
+            echo 'Ad-hoc signed only: not notarized, so a downloaded copy is blocked by Gatekeeper until it is cleared with `xattr -dr com.apple.quarantine`.'
+            echo
+            echo '| File | SHA-256 |'
+            echo '| --- | --- |'
+            for file in "$out"/*; do
+              echo "| $(basename "$file") | $(shasum -a 256 "$file" | cut -d' ' -f1) |"
+            done
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload unsigned x86_64 installer
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: macos-x64-unsigned-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/macos-x64-installers/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Retain packaging diagnostics
+        continue-on-error: true
+        if: always()
+        uses: actions/upload-artifact@v7.0.1
+        with:
+          name: macos-x64-unsigned-logs-${{ github.run_id }}-${{ github.run_attempt }}
+          include-hidden-files: true
+          path: apps/desktop/.desktop-build/packaging-runs/
+          if-no-files-found: warn
+          retention-days: 14
