@@ -532,13 +532,26 @@ export async function packageTarget(
       throw new Error(`desktop package: cannot clear ${output}; stop any running ${executable} and retry`, { cause })
     }
   }
+  // The Intel GitHub image caps at Xcode 16.4 (Swift 6.1), whose concurrency diagnostics reject the
+  // provider's Swift 6 sources. A hosted build stages the published, signed helper instead; the staging
+  // step owns native/bin then, and a missing generation fails here rather than shipping an application
+  // whose Computer Use tool cannot start.
+  const publishedCuaHelper = process.env.DSH_DESKTOP_CUA_NATIVE_SOURCE === 'published'
   if (target.platform === 'darwin' && invocation.unsigned) {
-    await packagingStep(run?.directory, 'macos:cua-helper', async () => {
-      const provider = 'packages/computer-use/cua-macos'
-      clearHelperOutput(join(REPOSITORY_ROOT, provider, 'native', 'bin'), 'dsh-cua-native')
-      const arch = target.arch === 'arm64' ? 'arm64' : 'x86_64'
-      await executePreparation(['--dir', provider, 'run', 'build:native', '--arch', arch], buildEnv, REPOSITORY_ROOT)
-    })
+    const stagedReceipt = join(REPOSITORY_ROOT, 'packages/computer-use/cua-macos/native/bin',
+      `darwin-${target.arch === 'arm64' ? 'arm64' : 'x64'}`, 'current.json')
+    if (publishedCuaHelper) {
+      if (!existsSync(stagedReceipt)) {
+        throw new Error(`desktop package: DSH_DESKTOP_CUA_NATIVE_SOURCE=published requires a staged Computer Use helper at ${stagedReceipt}`)
+      }
+    } else {
+      await packagingStep(run?.directory, 'macos:cua-helper', async () => {
+        const provider = 'packages/computer-use/cua-macos'
+        clearHelperOutput(join(REPOSITORY_ROOT, provider, 'native', 'bin'), 'dsh-cua-native')
+        const arch = target.arch === 'arm64' ? 'arm64' : 'x86_64'
+        await executePreparation(['--dir', provider, 'run', 'build:native', '--arch', arch], buildEnv, REPOSITORY_ROOT)
+      })
+    }
   }
   if (target.platform === 'win32') {
     await packagingStep(run?.directory, 'windows:cua-helper', async () => {

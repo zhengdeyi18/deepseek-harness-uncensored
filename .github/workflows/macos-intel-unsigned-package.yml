@@ -42,6 +42,20 @@ jobs:
           fi
           df -h /
 
+      - name: Reclaim image disk space
+        # The hosted image ships iOS simulator runtimes and Homebrew downloads that this build never
+        # reads; DMG creation needs several GB of scratch space on the runner's small volume.
+        run: |
+          for path in /Library/Developer/CoreSimulator/Profiles/Runtimes \
+                      /Library/Developer/CoreSimulator/Caches \
+                      "$HOME/Library/Developer/CoreSimulator/Caches" \
+                      "$HOME/Library/Caches/Homebrew"; do
+            [[ -e "$path" ]] || continue
+            echo "Removing $path"
+            sudo rm -rf -- "$path"
+          done
+          df -h /
+
       - uses: pnpm/action-setup@v5.0.0
         with:
           dest: ${{ runner.temp }}/setup-pnpm-${{ github.run_id }}-${{ github.run_attempt }}
@@ -57,9 +71,31 @@ jobs:
       - name: Check packaging configuration and toolchain
         run: pnpm run package:desktop:mac:x64:unsigned --check
 
+      - name: Stage published Computer Use helper
+        # The Intel hosted image caps at Xcode 16.4 (Swift 6.1), whose concurrency diagnostics reject the
+        # provider's Swift 6 sources. The published provider package carries the signed x64 helper the
+        # release lanes ship, so stage that generation instead of compiling Swift on this host.
+        run: |
+          version="$(node -p "require('./packages/computer-use/cua-macos/package.json').version")"
+          dest="$RUNNER_TEMP/cua-helper"
+          mkdir -p "$dest"
+          packed="$(npm pack "@deepseek-ai/dsh-cua-macos@$version" --pack-destination "$dest" 2>/dev/null | tail -1)"
+          tgz="$packed"
+          [[ -f "$tgz" ]] || tgz="$dest/$(basename "$packed")"
+          [[ -f "$tgz" ]] || { echo "::error::cannot locate the packed helper tarball ($packed)"; exit 1; }
+          tar -xzf "$tgz" -C "$dest"
+          if [[ ! -f "$dest/package/native/bin/darwin-x64/current.json" ]]; then
+            echo "::error::published @deepseek-ai/dsh-cua-macos@$version has no darwin-x64 helper"
+            exit 1
+          fi
+          rm -rf packages/computer-use/cua-macos/native/bin
+          cp -R "$dest/package/native/bin" packages/computer-use/cua-macos/native/bin
+          echo "Staged Computer Use helper $version: $(ls packages/computer-use/cua-macos/native/bin)"
+
       - name: Build unsigned x86_64 installer
         env:
           PACKAGE_BUILD_VERSION: ${{ inputs.build_version }}
+          DSH_DESKTOP_CUA_NATIVE_SOURCE: published
         run: |
           args=()
           if [[ -n "$PACKAGE_BUILD_VERSION" ]]; then args+=(--build-version "$PACKAGE_BUILD_VERSION"); fi
